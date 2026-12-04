@@ -1,0 +1,92 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "14,34,54 * * * *"
+  workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        default: random
+        options: [random, normal, slow, bust-cache, fail-lockfile, fail-auth, fail-docker, fail-timeout]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  DOCKER_BUILD_RECORD_UPLOAD: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick scenario
+        id: sc
+        run: |
+          s="${{ inputs.scenario || 'random' }}"
+          if [ "$s" = "random" ]; then
+            n=$((RANDOM % 100))
+            if   [ $n -lt 60 ]; then s=normal
+            elif [ $n -lt 72 ]; then s=slow
+            elif [ $n -lt 82 ]; then s=bust-cache
+            elif [ $n -lt 88 ]; then s=fail-lockfile
+            elif [ $n -lt 93 ]; then s=fail-auth
+            elif [ $n -lt 97 ]; then s=fail-docker
+            else s=fail-timeout; fi
+          fi
+          echo "POC_SCENARIO=$s"
+          echo "scenario=$s" >> "$GITHUB_OUTPUT"
+          echo "cache_bust=$([ "$s" = bust-cache ] && echo $RANDOM$RANDOM || echo 0)" >> "$GITHUB_OUTPUT"
+          echo "fail_docker=$([ "$s" = fail-docker ] && echo 1 || echo 0)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch shared lib
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          if [ "${{ steps.sc.outputs.scenario }}" = "fail-auth" ]; then
+            git ls-remote https://github.com/${{ github.repository_owner }}/ci-poc-shared-private.git
+          else
+            git ls-remote https://github.com/${{ github.repository }}.git HEAD
+          fi
+
+      - name: Simulate lockfile drift
+        if: steps.sc.outputs.scenario == 'fail-lockfile'
+        run: |
+          if [ -f go.mod ]; then : > go.sum; else npm pkg set dependencies.left-pad=1.3.0; fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          build-args: |
+            CACHE_BUST=${{ steps.sc.outputs.cache_bust }}
+            FAIL_DOCKER=${{ steps.sc.outputs.fail_docker }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:poc-cache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:poc-cache,mode=max,image-manifest=true,oci-mediatypes=true
+
+      - name: Run tests
+        timeout-minutes: 4
+        run: |
+          case "${{ steps.sc.outputs.scenario }}" in
+            slow) t=$((150 + RANDOM % 60)) ;;
+            fail-timeout) t=600 ;;
+            *) t=$((15 + RANDOM % 20)) ;;
+          esac
+          echo "running test suite (${t}s)"
+          sleep $t
